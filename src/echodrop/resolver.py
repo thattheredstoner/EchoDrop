@@ -1,24 +1,29 @@
-#!/usr/bin/env python3
-"""Fetch an authenticated Echo360 lesson page using yt-dlp's cookie loader."""
+"""Resolve Echo360 lessons and sections using the active cookie mode.
+
+Runs in-process (no helper subprocess): the server's Python environment is
+expected to provide ``yt-dlp`` for its cookie loader. Media URLs keep their
+signed query parameters so downloads do not fail with 403.
+"""
 
 from __future__ import annotations
 
 import json
-import os
+import logging
 import re
-import sys
-import urllib.request
 import urllib.parse
+import urllib.request
 from datetime import timedelta
 
-from yt_dlp import YoutubeDL
-from yt_dlp.cookies import load_cookies
+from src.echodrop import cookies
+from src.echodrop.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 def duration_seconds(value: str | None) -> int | None:
+    """Convert an ISO 8601 duration such as PT1H2M3S to seconds."""
     if not value or not value.startswith("PT"):
         return None
-    hours = minutes = seconds = 0.0
     match = re.fullmatch(r"PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?", value)
     if not match:
         return None
@@ -27,18 +32,21 @@ def duration_seconds(value: str | None) -> int | None:
 
 
 def normalized_media_url(value: str | None) -> str | None:
+    """Return a dedupe key for a media URL, preserving signed query params."""
     if not value:
         return None
     parsed = urllib.parse.urlsplit(value)
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return urllib.parse.urlunsplit(parsed)
 
 
 def media_filename(value: str) -> str:
+    """Return the stream filename such as s1_v or s2_av for a media URL."""
     name = urllib.parse.urlsplit(value).path.rsplit("/", 1)[-1]
     return name.rsplit(".", 1)[0] if "." in name else name
 
 
 def media_thumbnail(media: dict, fallback: str | None) -> str | None:
+    """Return the best available thumbnail for a playable media entry."""
     thumbnail = media.get("thumbnail") or media.get("thumbnailUri") or media.get("poster")
     if isinstance(thumbnail, dict):
         thumbnail = thumbnail.get("uri")
@@ -46,6 +54,7 @@ def media_thumbnail(media: dict, fallback: str | None) -> str | None:
 
 
 def derived_thumbnail(value: str, fallback: str | None) -> str | None:
+    """Derive a thumbnails.echo360.org.uk URL for an s<N>_v/s<N>_av stream."""
     match = re.search(r"/(s(\d+)_(?:v|av))\.m3u8$", urllib.parse.urlsplit(value).path)
     if not match:
         return fallback
@@ -54,28 +63,24 @@ def derived_thumbnail(value: str, fallback: str | None) -> str | None:
     return urllib.parse.urlunsplit(("https", "thumbnails.echo360.org.uk", thumbnail_path, "", ""))
 
 
+def _authenticated_opener() -> urllib.request.OpenerDirector:
+    """Build an opener for Echo360 requests using the active cookie mode."""
+    if cookies.USE_BRAVE_COOKIES and not cookies.brave_cookie_database_found():
+        raise RuntimeError("Brave cookie database was not found")
+    return cookies.request_opener()
+
+
+def _fetch(url: str, opener: urllib.request.OpenerDirector, timeout: int) -> str:
+    request = urllib.request.Request(url, headers=cookies.request_headers())
+    with opener.open(request, timeout=timeout) as response:
+        return response.read().decode("utf-8")
+
+
 def resolve_lesson(url: str) -> dict:
-    ydl = YoutubeDL({"quiet": True})
-    cookie_mode = os.environ.get("ECHODROP_COOKIE_MODE", "brave")
-    if cookie_mode == "brave":
-        cookies = load_cookies(None, ("brave", "Default", None, None), ydl)
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
-    else:
-        opener = urllib.request.build_opener()
-    headers = {"User-Agent": "Mozilla/5.0"}
-    if cookie_mode != "brave":
-        cookie_file = os.environ.get("ECHODROP_COOKIE_FILE")
-        if cookie_file:
-            cookie_header = ""
-            try:
-                cookie_header = open(cookie_file, "r", encoding="utf-8").read().strip()
-            except FileNotFoundError:
-                pass
-            if cookie_header:
-                headers["Cookie"] = cookie_header
-    request = urllib.request.Request(url, headers=headers)
-    with opener.open(request, timeout=30) as response:
-        html = response.read().decode("utf-8")
+    """Resolve a single lesson page into its playable media formats."""
+    timeout = settings().request_timeout
+    opener = _authenticated_opener()
+    html = _fetch(url, opener, timeout)
     match = re.search(r'\["echoPlayerV2FullApp"\]\("((?:\\.|[^"])*)"\)', html)
     if not match:
         raise RuntimeError("The authenticated Echo360 lesson player data was not found")
@@ -115,28 +120,12 @@ def resolve_lesson(url: str) -> dict:
 
 
 def resolve_section(url: str) -> dict:
-    ydl = YoutubeDL({"quiet": True})
-    cookie_mode = os.environ.get("ECHODROP_COOKIE_MODE", "brave")
-    if cookie_mode == "brave":
-        cookies = load_cookies(None, ("brave", "Default", None, None), ydl)
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
-    else:
-        opener = urllib.request.build_opener()
+    """Resolve a section URL into its list of recorded lessons."""
+    timeout = settings().request_timeout
+    opener = _authenticated_opener()
     section_id = re.search(r"/section/([^/]+)", urllib.parse.urlparse(url).path).group(1)
-    headers = {"User-Agent": "Mozilla/5.0"}
-    if cookie_mode != "brave":
-        cookie_file = os.environ.get("ECHODROP_COOKIE_FILE")
-        if cookie_file:
-            cookie_header = ""
-            try:
-                cookie_header = open(cookie_file, "r", encoding="utf-8").read().strip()
-            except FileNotFoundError:
-                pass
-            if cookie_header:
-                headers["Cookie"] = cookie_header
-    with opener.open(urllib.request.Request(f"https://echo360.org.uk/section/{section_id}/syllabus", headers=headers), timeout=30) as response:
-        syllabus = json.loads(response.read().decode("utf-8"))
-    lesson_entries = []
+    syllabus = json.loads(_fetch(f"https://echo360.org.uk/section/{section_id}/syllabus", opener, timeout))
+    lectures = []
     for item in syllabus.get("data", []):
         lesson_info = item.get("lesson", {})
         lesson_data = lesson_info.get("lesson", {})
@@ -144,10 +133,8 @@ def resolve_section(url: str) -> dict:
             media.get("mediaType") == "Video" and media.get("isAvailable") is True
             for media in lesson_info.get("medias", [])
         )
-        if lesson_data.get("id") and available_video:
-            lesson_entries.append(lesson_data)
-    lectures = []
-    for lesson_data in lesson_entries:
+        if not lesson_data.get("id") or not available_video:
+            continue
         title = lesson_data.get("title") or lesson_data.get("name") or f"Lecture {len(lectures) + 1}"
         lesson_url = f"https://echo360.org.uk/lesson/{lesson_data['id']}/classroom?focus=Video"
         lectures.append({
@@ -163,14 +150,8 @@ def resolve_section(url: str) -> dict:
     return {"lectures": lectures}
 
 
-def main() -> None:
-    url = sys.argv[1]
+def resolve(url: str) -> dict:
+    """Resolve an Echo360 URL, dispatching on section vs lesson."""
     if "/section/" in url:
-        result = resolve_section(url)
-    else:
-        result = resolve_lesson(url)
-    print(json.dumps(result))
-
-
-if __name__ == "__main__":
-    main()
+        return resolve_section(url)
+    return resolve_lesson(url)
