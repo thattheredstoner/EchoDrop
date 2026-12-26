@@ -143,12 +143,39 @@ async function selectLecture(id) {
 async function loadStatus() {
   try {
     const status = await (await fetch("/api/status")).json();
-    $("#connectionStatus span").textContent = status.configured ? "Brave cookies ready" : "Brave cookies not configured";
+    $("#connectionStatus span").textContent = status.useBraveCookies
+      ? "Brave cookies selected"
+      : status.configured ? "Cookie header ready" : "Authentication not configured";
     $("#connectionStatus").classList.toggle("offline", !status.configured);
   } catch {
     $("#connectionStatus span").textContent = "Local preview mode";
   }
 }
+
+$("#connectionStatus").addEventListener("click", async () => {
+  const cookie = window.prompt(
+    "Paste the Echo360 Cookie header from Brave DevTools (Network request). It will be stored only on this computer.",
+    ""
+  );
+  if (cookie === null) return;
+  if (!cookie.trim()) {
+    showToast("Cookie header not changed");
+    return;
+  }
+  try {
+    const response = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cookie: cookie.trim(), useBraveCookies: false })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    showToast("Authentication configured");
+    loadStatus();
+  } catch (error) {
+    showToast(error.message || "Could not save authentication");
+  }
+});
 
 $("#searchInput").addEventListener("input", renderLectures);
 $("#resolveRecording").addEventListener("click", async (event) => {
@@ -197,7 +224,7 @@ $("#downloadBtn").addEventListener("click", async () => {
       videoFormatId: video?.formatId,
       audioFormatId: audio?.formatId,
       videoUrl: video?.url || "",
-      audioUrl: audio && audio !== video ? audio.url : ""
+      audioUrl: audio && (audio !== video || audio.type === "Video + audio") ? audio.url : ""
     }) });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);

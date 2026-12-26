@@ -17,21 +17,37 @@ import threading
 import tempfile
 import uuid
 import urllib.parse
+from collections import deque
+from contextlib import ExitStack
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-CONFIG_DIR = Path(os.environ.get("ECHODROP_CONFIG_DIR", Path.home() / ".config" / "echodrop"))
+if os.name == "nt":
+    DEFAULT_CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "EchoDrop"
+else:
+    DEFAULT_CONFIG_DIR = Path.home() / ".config" / "echodrop"
+CONFIG_DIR = Path(os.environ.get("ECHODROP_CONFIG_DIR", DEFAULT_CONFIG_DIR))
 COOKIE_FILE = CONFIG_DIR / "cookie-header.txt"
 MODE_FILE = CONFIG_DIR / "browser-cookie-mode"
 BRAVE_COOKIE_DATABASES = [
     Path.home() / ".var" / "app" / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser" / "Default" / "Cookies",
     Path.home() / ".config" / "BraveSoftware" / "Brave-Browser" / "Default" / "Cookies",
 ]
+if os.name == "nt":
+    brave_user_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "BraveSoftware" / "Brave-Browser" / "User Data"
+    BRAVE_COOKIE_DATABASES = [
+        brave_user_data / "Default" / "Network" / "Cookies",
+        brave_user_data / "Default" / "Cookies",
+        *BRAVE_COOKIE_DATABASES,
+    ]
 DOWNLOAD_DIR = Path(os.environ.get("ECHODROP_DOWNLOAD_DIR", Path.home() / "Downloads" / "Lectures")).expanduser()
 PORT = int(os.environ.get("ECHODROP_PORT", "8787"))
-USE_BRAVE_COOKIES = MODE_FILE.is_file() and MODE_FILE.read_text(encoding="utf-8").strip() == "brave"
+if MODE_FILE.is_file():
+    USE_BRAVE_COOKIES = MODE_FILE.read_text(encoding="utf-8").strip() == "brave"
+else:
+    USE_BRAVE_COOKIES = any(path.is_file() for path in BRAVE_COOKIE_DATABASES)
 DOWNLOAD_JOBS: dict[str, dict] = {}
 DOWNLOAD_JOBS_LOCK = threading.Lock()
 
@@ -47,7 +63,8 @@ def yt_dlp_path() -> str | None:
     configured_path = os.environ.get("ECHODROP_YT_DLP")
     if configured_path:
         candidate = Path(configured_path).expanduser()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        # The executable bit is only meaningful on POSIX systems.
+        if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
             return str(candidate)
     executable = shutil.which("yt-dlp")
     if executable:
@@ -69,12 +86,16 @@ def run_yt_dlp(args: list[str], timeout: int = 120, progress_callback=None) -> t
     if not executable:
         raise RuntimeError("yt-dlp is not installed. Install it with: python3 -m pip install -U yt-dlp")
     command = [executable, *cookie_args(), *args]
-    environment = os.environ.copy()
-    with tempfile.TemporaryDirectory(prefix="echodrop-yt-dlp-") as temporary_home:
-        if USE_BRAVE_COOKIES:
+    with ExitStack() as stack:
+        environment = os.environ.copy()
+        if os.name != "nt" and USE_BRAVE_COOKIES:
+            # Linux: yt-dlp reads Brave cookies from $HOME/.config/BraveSoftware.
+            # Flatpak keeps them under ~/.var/app/com.brave.Browser/config, so
+            # point yt-dlp at a temporary HOME that symlinks the real directory.
             brave_config = next((path.parent.parent.parent.parent for path in BRAVE_COOKIE_DATABASES if path.is_file()), None)
             if brave_config is None:
-                raise RuntimeError("Flatpak Brave cookie database was not found")
+                raise RuntimeError("Brave cookie database was not found")
+            temporary_home = stack.enter_context(tempfile.TemporaryDirectory(prefix="echodrop-yt-dlp-"))
             temporary_config = Path(temporary_home) / ".config"
             temporary_config.mkdir()
             (temporary_config / "BraveSoftware").symlink_to(brave_config / "BraveSoftware", target_is_directory=True)
@@ -117,7 +138,12 @@ def media_duration(path: str) -> float | None:
         return None
 
 
-def run_ffmpeg(command: list[str], duration: float | None, progress_callback=None) -> subprocess.CompletedProcess:
+def run_ffmpeg(
+    command: list[str],
+    duration: float | None,
+    progress_callback=None,
+    timeout: int = 24 * 60 * 60,
+) -> subprocess.CompletedProcess:
     process = subprocess.Popen(
         [*command[:-1], "-progress", "pipe:1", "-nostats", command[-1]],
         stdout=subprocess.PIPE,
@@ -127,18 +153,61 @@ def run_ffmpeg(command: list[str], duration: float | None, progress_callback=Non
     )
     progress: dict[str, str] = {}
     assert process.stdout is not None
-    for line in process.stdout:
-        key, _, value = line.strip().partition("=")
-        if not key:
-            continue
-        progress[key] = value
-        if key == "progress" and progress_callback:
-            elapsed = int(progress.get("out_time_ms", "0")) / 1_000_000
-            percent = min(100, elapsed / duration * 100) if duration and duration > 0 else None
-            progress_callback(percent, progress.get("speed", ""))
-    stderr = process.stderr.read() if process.stderr else ""
-    process.wait()
+    stderr_lines = deque(maxlen=100)
+
+    def read_progress() -> None:
+        for line in process.stdout:
+            key, _, value = line.strip().partition("=")
+            if not key:
+                continue
+            progress[key] = value
+            if key == "progress" and progress_callback:
+                elapsed = int(progress.get("out_time_ms", "0")) / 1_000_000
+                percent = min(100, elapsed / duration * 100) if duration and duration > 0 else None
+                progress_callback(percent, progress.get("speed", ""))
+
+    def read_errors() -> None:
+        if process.stderr:
+            stderr_lines.extend(process.stderr)
+
+    progress_reader = threading.Thread(target=read_progress, daemon=True)
+    error_reader = threading.Thread(target=read_errors, daemon=True)
+    progress_reader.start()
+    error_reader.start()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        progress_reader.join()
+        error_reader.join()
+    stderr = "".join(stderr_lines)
     return subprocess.CompletedProcess(command, process.returncode, "", stderr)
+
+
+def validate_media_output(path: Path, require_video: bool, require_audio: bool) -> None:
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError("FFmpeg produced an empty output file")
+    completed = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if completed.returncode:
+        detail = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "FFmpeg output could not be read"
+        raise RuntimeError(detail)
+    try:
+        stream_types = {stream.get("codec_type") for stream in json.loads(completed.stdout).get("streams", [])}
+    except json.JSONDecodeError as error:
+        raise RuntimeError("FFprobe returned invalid output metadata") from error
+    if require_video and "video" not in stream_types:
+        raise RuntimeError("FFmpeg output does not contain a video stream")
+    if require_audio and "audio" not in stream_types:
+        raise RuntimeError("FFmpeg output does not contain an audio stream")
 
 
 def resolve_echo_lesson(url: str) -> dict:
@@ -150,16 +219,23 @@ def resolve_echo_lesson(url: str) -> dict:
     # the resolver dependency is installed.
     python_executable = sys.executable
     helper = ROOT / "echo_resolver.py"
-    environment = os.environ.copy()
-    with tempfile.TemporaryDirectory(prefix="echodrop-yt-dlp-") as temporary_home:
-        brave_config = next((path.parent.parent.parent.parent for path in BRAVE_COOKIE_DATABASES if path.is_file()), None)
-        if USE_BRAVE_COOKIES and brave_config is None:
-            raise RuntimeError("Flatpak Brave cookie database was not found")
-        if USE_BRAVE_COOKIES:
+    if USE_BRAVE_COOKIES and not any(path.is_file() for path in BRAVE_COOKIE_DATABASES):
+        raise RuntimeError("Brave cookie database was not found")
+    with ExitStack() as stack:
+        environment = os.environ.copy()
+        if os.name != "nt" and USE_BRAVE_COOKIES:
+            # Linux (including Flatpak): make the Brave cookie database visible
+            # to yt-dlp under a temporary HOME, as in run_yt_dlp().
+            brave_config = next((path.parent.parent.parent.parent for path in BRAVE_COOKIE_DATABASES if path.is_file()), None)
+            if brave_config is None:
+                raise RuntimeError("Brave cookie database was not found")
+            temporary_home = stack.enter_context(tempfile.TemporaryDirectory(prefix="echodrop-yt-dlp-"))
             temporary_config = Path(temporary_home) / ".config"
             temporary_config.mkdir()
             (temporary_config / "BraveSoftware").symlink_to(brave_config / "BraveSoftware", target_is_directory=True)
             environment["HOME"] = temporary_home
+        environment["ECHODROP_COOKIE_MODE"] = "brave" if USE_BRAVE_COOKIES else "header"
+        environment["ECHODROP_COOKIE_FILE"] = str(COOKIE_FILE)
         completed = subprocess.run(
             [python_executable, str(helper), url],
             cwd=ROOT,
@@ -243,7 +319,7 @@ class EchoDropHandler(BaseHTTPRequestHandler):
         download_dir = data.get("downloadDir", str(DOWNLOAD_DIR)).strip()
         use_brave_cookies = bool(data.get("useBraveCookies", False))
         if use_brave_cookies and not any(path.is_file() for path in BRAVE_COOKIE_DATABASES):
-            raise ValueError("Flatpak Brave Cookies database was not found")
+            raise ValueError("Brave Cookies database was not found")
         if cookie and ("\n" in cookie or "\r" in cookie):
             raise ValueError("Cookie header must be a single line")
         CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -347,6 +423,7 @@ class EchoDropHandler(BaseHTTPRequestHandler):
                         DOWNLOAD_JOBS[job_id]["progress"] = round(percent, 1)
                     if speed:
                         DOWNLOAD_JOBS[job_id]["speed"] = speed
+        temporary_output = None
         try:
             update("Downloading")
             if len(download_args) == 1:
@@ -354,6 +431,7 @@ class EchoDropHandler(BaseHTTPRequestHandler):
                 update("Completed")
                 return
             video_url, audio_url, output_path = download_args
+            same_source = bool(video_url and audio_url and video_url == audio_url)
             with tempfile.TemporaryDirectory(prefix="echodrop-media-") as directory:
                 inputs = []
                 if video_url:
@@ -361,15 +439,19 @@ class EchoDropHandler(BaseHTTPRequestHandler):
                     run_yt_dlp(["--newline", "--no-warnings", "-o", video_path, str(video_url)], timeout=24 * 60 * 60, progress_callback=lambda percent, speed: update_progress(percent, speed, "Video"))
                     video_file = next(Path(directory).glob("video.*"))
                     inputs.extend(["-i", str(video_file)])
-                if audio_url:
+                if audio_url and not same_source:
                     audio_path = str(Path(directory) / "audio.%(ext)s")
                     run_yt_dlp(["--newline", "--no-warnings", "-o", audio_path, str(audio_url)], timeout=24 * 60 * 60, progress_callback=lambda percent, speed: update_progress(percent, speed, "Audio"))
                     audio_file = next(Path(directory).glob("audio.*"))
                     inputs.extend(["-i", str(audio_file)])
-                destination = str(output_path)
+                destination_path = Path(output_path)
+                temporary_output = destination_path.with_name(f"{destination_path.stem}.{job_id}.tmp.mp4")
+                destination = str(temporary_output)
                 if video_url:
                     command = ["ffmpeg", "-y", *inputs, "-map", "0:v:0"]
-                    if audio_url:
+                    if same_source:
+                        command.extend(["-map", "0:a:0?"])
+                    elif audio_url:
                         command.extend(["-map", "1:a:0"])
                     command.extend(["-c:v", "copy", "-c:a", "aac", destination])
                 else:
@@ -383,10 +465,19 @@ class EchoDropHandler(BaseHTTPRequestHandler):
                 )
                 if completed.returncode:
                     raise RuntimeError(completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "ffmpeg merge failed")
+                validate_media_output(
+                    temporary_output,
+                    require_video=bool(video_url),
+                    require_audio=bool(audio_url),
+                )
+                os.replace(temporary_output, destination_path)
             update("Completed")
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             print(f"[echodrop] download failed: {error}")
             update(f"Failed: {error}")
+        finally:
+            if temporary_output is not None:
+                temporary_output.unlink(missing_ok=True)
 
     def serve_static(self, path: str) -> None:
         relative = urllib.parse.unquote(path.lstrip("/")) or "index.html"

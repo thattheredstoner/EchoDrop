@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -55,9 +56,24 @@ def derived_thumbnail(value: str, fallback: str | None) -> str | None:
 
 def resolve_lesson(url: str) -> dict:
     ydl = YoutubeDL({"quiet": True})
-    cookies = load_cookies(None, ("brave", "Default", None, None), ydl)
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    cookie_mode = os.environ.get("ECHODROP_COOKIE_MODE", "brave")
+    if cookie_mode == "brave":
+        cookies = load_cookies(None, ("brave", "Default", None, None), ydl)
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    else:
+        opener = urllib.request.build_opener()
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if cookie_mode != "brave":
+        cookie_file = os.environ.get("ECHODROP_COOKIE_FILE")
+        if cookie_file:
+            cookie_header = ""
+            try:
+                cookie_header = open(cookie_file, "r", encoding="utf-8").read().strip()
+            except FileNotFoundError:
+                pass
+            if cookie_header:
+                headers["Cookie"] = cookie_header
+    request = urllib.request.Request(url, headers=headers)
     with opener.open(request, timeout=30) as response:
         html = response.read().decode("utf-8")
     match = re.search(r'\["echoPlayerV2FullApp"\]\("((?:\\.|[^"])*)"\)', html)
@@ -70,8 +86,9 @@ def resolve_lesson(url: str) -> dict:
     formats = []
     seen_urls = set()
     for media in video.get("playableMedias") or []:
-        media_url = normalized_media_url(media.get("uri"))
-        if not media_url or media_url in seen_urls:
+        media_url = media.get("uri")
+        media_key = normalized_media_url(media_url)
+        if not media_url or not media_key or media_key in seen_urls:
             continue
         filename = media_filename(media_url)
         filename_match = re.fullmatch(r"s\d+_(v|a|av)\.m3u8", urllib.parse.urlsplit(media_url).path.rsplit("/", 1)[-1])
@@ -79,7 +96,7 @@ def resolve_lesson(url: str) -> dict:
             continue
         suffix = filename_match.group(1)
         media_type = {"v": "Video", "a": "Audio", "av": "Video + audio"}[suffix]
-        seen_urls.add(media_url)
+        seen_urls.add(media_key)
         formats.append({
             "formatId": f"echo-{media_type.lower()}-{len(formats)}",
             "type": media_type,
@@ -99,10 +116,25 @@ def resolve_lesson(url: str) -> dict:
 
 def resolve_section(url: str) -> dict:
     ydl = YoutubeDL({"quiet": True})
-    cookies = load_cookies(None, ("brave", "Default", None, None), ydl)
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    cookie_mode = os.environ.get("ECHODROP_COOKIE_MODE", "brave")
+    if cookie_mode == "brave":
+        cookies = load_cookies(None, ("brave", "Default", None, None), ydl)
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    else:
+        opener = urllib.request.build_opener()
     section_id = re.search(r"/section/([^/]+)", urllib.parse.urlparse(url).path).group(1)
-    with opener.open(urllib.request.Request(f"https://echo360.org.uk/section/{section_id}/syllabus", headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as response:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if cookie_mode != "brave":
+        cookie_file = os.environ.get("ECHODROP_COOKIE_FILE")
+        if cookie_file:
+            cookie_header = ""
+            try:
+                cookie_header = open(cookie_file, "r", encoding="utf-8").read().strip()
+            except FileNotFoundError:
+                pass
+            if cookie_header:
+                headers["Cookie"] = cookie_header
+    with opener.open(urllib.request.Request(f"https://echo360.org.uk/section/{section_id}/syllabus", headers=headers), timeout=30) as response:
         syllabus = json.loads(response.read().decode("utf-8"))
     lesson_entries = []
     for item in syllabus.get("data", []):
