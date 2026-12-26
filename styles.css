@@ -30,6 +30,7 @@ button { cursor: pointer; border: 0; }
 .page-content { max-width: 1370px; margin: 0 auto; padding: 38px 40px 65px; }
 .page-intro { display: flex; justify-content: flex-end; margin-bottom: 28px; }
 .connection { color: var(--muted); font-size: 10px; display: flex; align-items: center; gap: 7px; }
+.config-button { background: transparent; padding: 4px 0; }
 .connection i { width: 7px; height: 7px; background: var(--green); border-radius: 50%; box-shadow: 0 0 0 3px rgba(66, 201, 149, .15); }
 .connection.offline i { background: var(--warning); box-shadow: 0 0 0 3px rgba(231, 173, 85, .15); }
 

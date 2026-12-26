@@ -1,0 +1,38 @@
+# EchoDrop configuration
+#
+# Copy this file into your EchoDrop config directory and edit the values:
+#   Windows:      %LOCALAPPDATA%\EchoDrop\config.toml
+#   macOS/Linux:  ~/.config/echodrop/config.toml
+#
+# Every setting is optional; the values below are the built-in defaults.
+# Environment variables (ECHODROP_CONFIG_DIR, ECHODROP_DOWNLOAD_DIR,
+# ECHODROP_PORT, ECHODROP_YT_DLP) override this file.
+
+# Browser whose cookies EchoDrop reads (passed to yt-dlp as
+# --cookies-from-browser <browser>:Default).
+browser = "brave"
+
+# How EchoDrop authenticates with Echo360:
+#   "auto"   - use Brave cookies when a Brave cookie database is found,
+#              otherwise fall back to the pasted Cookie header (default)
+#   "brave"  - always read cookies from the browser profile
+#   "header" - always use the Cookie header saved via the web UI
+cookie_mode = "auto"
+
+# Where downloads are saved. Default: ~/Downloads/Lectures
+# Windows example: download_dir = "C:\\Users\\kayde\\Downloads\\Lectures"
+# Linux example:   download_dir = "/home/kayde/Downloads/Lectures"
+
+# Address and port the local server binds to.
+# ip = "127.0.0.1"
+# port = 8787
+
+# Timeout in seconds for Echo360 API requests.
+# request_timeout = 30
+
+# Maximum accepted request body size in bytes (default 1 MiB).
+# max_request_size = 1048576
+
+# Explicit path to the yt-dlp executable, when it is not on your PATH.
+# Windows example: yt_dlp = "C:\\Users\\kayde\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\yt-dlp.exe"
+# Linux example:   yt_dlp = "/home/kayde/.local/bin/yt-dlp"
